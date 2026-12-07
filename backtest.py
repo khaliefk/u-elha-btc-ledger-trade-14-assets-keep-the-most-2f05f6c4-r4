@@ -1,422 +1,460 @@
-#!/usr/bin/env python3
-"""Offline replay of the btc-ledger/v1 market, for checking the bot in
-main.py against the kit's practice window without the sandbox.
+"""Local replay of the BTC Ledger practice window.
 
-The engine follows the kit's rules in exact integer arithmetic:
+This script rebuilds the kit's practice window from its frozen USD
+candles (BTC-quoted with the same integer arithmetic the harness
+uses), replays the market rules exactly (next-open fills, 0.3% fee,
+percent-of-holdings orders, closing sale, score as final BTC times
+one minus the worst drawdown), and runs three entrants over it:
 
-  - total holdings at a decision are the BTC balance plus every open
-    position marked at its latest close, with closes updated line by
-    line inside a step;
-  - a buy of N percent spends floor(holdings * N / 100), is refused
-    when that spend beats the BTC balance left after buys still
-    waiting, and fills at the next step's open for
-    floor(after-fee spend * 1e12 / open) units, with a zero quantity
-    refused;
-  - a sell of N percent offers floor(floor(holdings * N / 100) *
-    1e12 / latest close) units, or the whole position when that is
-    as much or more, fills at the next open, and credits the
-    after-fee value;
-  - an order whose asset has no candle at the next step lapses, and
-    so does one decided on the last step;
-  - at the end, every remaining position is sold at its latest close
-    with the same 0.3% fee;
-  - the equity curve is 1 BTC, then holdings at each step's closes,
-    then the final BTC, and the score is the final BTC times the
-    worst ratio of equity to its running peak, floored once.
+- this repository's bot, executed as `python3 -P -s main.py`;
+- a hold baseline that never trades;
+- the kit's momentum baseline (buy 20% on an up candle when flat,
+  sell 100% on a down candle when holding).
 
-Prices in the kit dataset are quoted in USDC per series; the replay
-divides each asset candle by the BTC candle of the same step,
-exactly as the harness does, before handing lines to a bot.
+It prints the full window first, then robustness slices: cold-start
+segments of 96 and 48 steps, a mirrored window (prices inverted
+around each asset's first close), a reversed window (closes in
+reverse order, each open set to the previous reversed close), the
+six reorderings of the three 96-step segments, and 70
+block-bootstrap windows whose return blocks (lengths drawn from
+12, 24, 48 and 96 steps, assets kept in sync) are resampled with a
+fixed seed.
 
-Run: python3 backtest.py [--kit <kit dir>] [--segments 3]
-It prints the hold baseline, the kit's momentum baseline, and this
-repo's bot, on the full window and on cold-start segments, then a
-robustness summary for the bot: a mirrored window (prices inverted,
-so the rally becomes a BTC-led selloff), a reversed window, and
-block-bootstrap windows that resample 24-step return blocks with
-the three assets kept in sync.
+Usage: python3 backtest.py [--kit <kit directory>]
+The kit directory holds dataset/manifest.json and dataset/candles/.
+Without --kit the script looks for the kit next to this repository.
 """
 
 import argparse
 import gzip
+import itertools
 import json
 import os
 import random
 import statistics
+import subprocess
+import sys
 
-PBTC = 10 ** 12
-START = PBTC
-STEP_MS = 15 * 60_000
-UNIVERSE = ("ETH", "SOL", "RAY")
-
-
-def value(qty, price):
-    return qty * price // PBTC
-
-
-def after_fee(x):
-    return x * 9970 // 10000
+ASSETS = ("ETH", "SOL", "RAY")
+STEP_MS = 900_000
+SCALE = 10 ** 12
+START_PBTC = SCALE
+REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
-def quoted_in_btc(asset, candle, btc_candle):
-    open_ = candle["o"] * PBTC // btc_candle["o"]
-    close = candle["c"] * PBTC // btc_candle["c"]
-    return {
-        "asset": asset,
-        "t": candle["t"],
-        "o": open_,
-        "h": max(open_, close, candle["h"] * PBTC // btc_candle["l"]),
-        "l": min(open_, close, candle["l"] * PBTC // btc_candle["h"]),
-        "c": close,
-    }
+# ------------------------------------------------------------------
+# Dataset loading and BTC quoting
+# ------------------------------------------------------------------
+
+def find_kit(explicit):
+    candidates = []
+    if explicit:
+        candidates.append(explicit)
+    env = os.environ.get("BTC_LEDGER_KIT")
+    if env:
+        candidates.append(env)
+    slug = "u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4-kit"
+    parent = os.path.dirname(REPO_DIR)
+    candidates.append(os.path.join(parent, slug, slug))
+    candidates.append(os.path.join(parent, slug))
+    for path in candidates:
+        if os.path.isfile(os.path.join(path, "dataset", "manifest.json")):
+            return path
+    raise SystemExit("kit dataset not found; pass --kit <kit directory>")
 
 
-def load_steps(kit_dir):
-    with open(os.path.join(kit_dir, "dataset", "manifest.json")) as fh:
-        manifest = json.load(fh)
+def load_series(kit, name):
+    path = os.path.join(kit, "dataset", "candles", name + ".ndjson.gz")
+    by_close = {}
+    with gzip.open(path, "rt") as handle:
+        for line in handle:
+            row = json.loads(line)
+            by_close[row["t"]] = (int(row["o"]), int(row["h"]),
+                                  int(row["l"]), int(row["c"]))
+    return by_close
+
+
+def build_steps(kit):
+    with open(os.path.join(kit, "dataset", "manifest.json")) as handle:
+        manifest = json.load(handle)
     start_ms = manifest["window"]["start_ms"]
-    steps_n = manifest["window"]["steps"]
-
-    def series(name):
-        path = os.path.join(kit_dir, "dataset", "candles", name + ".ndjson.gz")
-        rows = {}
-        with gzip.open(path, "rt") as fh:
-            for line in fh:
-                d = json.loads(line)
-                rows[d["t"]] = {
-                    k: (d[k] if k == "t" else int(d[k]))
-                    for k in ("t", "o", "h", "l", "c")
-                }
-        return rows
-
-    btc = series("BTC")
-    assets = {a: series(a) for a in UNIVERSE}
+    step_count = manifest["window"]["steps"]
+    btc = load_series(kit, "BTC")
+    series = {asset: load_series(kit, asset) for asset in ASSETS}
     steps = []
-    for k in range(steps_n):
+    for k in range(step_count):
         t = start_ms + (k + 1) * STEP_MS
         step = []
         btc_candle = btc.get(t)
         if btc_candle is not None:
-            for a in UNIVERSE:
-                candle = assets[a].get(t)
-                if candle is not None:
-                    step.append(quoted_in_btc(a, candle, btc_candle))
+            b_open, b_high, b_low, b_close = btc_candle
+            for asset in ASSETS:
+                quote = series[asset].get(t)
+                if quote is None:
+                    continue
+                a_open, a_high, a_low, a_close = quote
+                o = a_open * SCALE // b_open
+                c = a_close * SCALE // b_close
+                h = max(o, c, a_high * SCALE // b_low)
+                l = min(o, c, a_low * SCALE // b_high)
+                step.append({"asset": asset, "t": t, "o": o, "h": h, "l": l, "c": c})
         steps.append(step)
     return steps
 
 
-def parse_decision(line):
-    try:
-        x = json.loads(line)
-    except (ValueError, RecursionError):
-        return None
-    if not isinstance(x, dict):
-        return None
-    keys = ",".join(sorted(x.keys()))
-    if x.get("action") == "hold":
-        return {"action": "hold"} if keys == "action" else None
-    if x.get("action") not in ("buy", "sell") or keys != "action,pct":
-        return None
-    pct = x["pct"]
-    if isinstance(pct, bool) or not isinstance(pct, (int, float)):
-        return None
-    if int(pct) != pct or pct < 20 or pct > 100:
-        return None
-    return {"action": x["action"], "pct": int(pct)}
+# ------------------------------------------------------------------
+# Market replay (integer ledger, next-open fills)
+# ------------------------------------------------------------------
+
+def _value(qty, price):
+    return qty * price // SCALE
 
 
-class Engine:
-    """Balances, fills, refusals and the equity curve for one run."""
+def _after_fee(amount):
+    return amount * 9970 // 10_000
 
+
+class Replay:
     def __init__(self, steps):
         self.steps = steps
-        self.btc = START
-        self.qty = {a: 0 for a in UNIVERSE}
-        self.latest = {}
-        self.curve = [START]
+        self.btc = START_PBTC
+        self.qty = {asset: 0 for asset in ASSETS}
+        self.latest_close = {}
+        self.curve = [START_PBTC]
         self.trades = 0
-        self.refused = {}
+        self.rejected = 0
         self.fees = 0
         self.pending = []
 
-    def equity(self):
+    def holdings(self):
         total = self.btc
-        for a, q in self.qty.items():
-            if q > 0:
-                total += value(q, self.latest[a])
+        for asset, qty in self.qty.items():
+            if qty > 0:
+                total += _value(qty, self.latest_close[asset])
         return total
 
-    def _refuse(self, reason):
-        self.refused[reason] = self.refused.get(reason, 0) + 1
-
     def _fill_pending(self, step):
-        opens = {cd["asset"]: cd["o"] for cd in step}
-        for order in self.pending:
-            open_ = opens.get(order["asset"])
-            if open_ is None:
-                self._refuse("no_candle")
+        opens = {candle["asset"]: candle["o"] for candle in step}
+        for asset, side, amount in self.pending:
+            if asset not in opens:
+                self.rejected += 1
                 continue
-            if order["side"] == "buy":
-                qty = after_fee(order["amount"]) * PBTC // open_
-                if qty == 0:
-                    self._refuse("zero_qty")
+            open_px = opens[asset]
+            if side == "buy":
+                bought = _after_fee(amount) * SCALE // open_px
+                if bought == 0:
+                    self.rejected += 1
                     continue
-                self.btc -= order["amount"]
-                self.qty[order["asset"]] += qty
-                self.fees += order["amount"] - after_fee(order["amount"])
+                self.btc -= amount
+                self.qty[asset] += bought
+                self.fees += amount - _after_fee(amount)
             else:
-                gross = value(order["amount"], open_)
-                self.btc += after_fee(gross)
-                self.qty[order["asset"]] -= order["amount"]
-                self.fees += gross - after_fee(gross)
+                gross = _value(amount, open_px)
+                self.btc += _after_fee(gross)
+                self.qty[asset] -= amount
+                self.fees += gross - _after_fee(gross)
             self.trades += 1
         self.pending = []
 
-    def _decide_one(self, cd, line, is_last):
-        decision = parse_decision(line)
+    def _apply(self, candle, decision, is_last):
         if decision is None:
-            return self._refuse("malformed")
-        if decision["action"] == "hold":
+            self.rejected += 1
+            return
+        action, pct = decision
+        if action == "hold":
             return
         if is_last:
-            return self._refuse("after_end")
-        want = self.equity() * decision["pct"] // 100
-        if decision["action"] == "buy":
-            waiting = sum(o["amount"] for o in self.pending
-                          if o["side"] == "buy")
-            if want > self.btc - waiting:
-                return self._refuse("insufficient_btc")
-            self.pending.append(
-                {"asset": cd["asset"], "side": "buy", "amount": want})
+            self.rejected += 1
             return
-        selling = sum(o["amount"] for o in self.pending
-                      if o["side"] == "sell" and o["asset"] == cd["asset"])
-        left = self.qty[cd["asset"]] - selling
+        wanted = self.holdings() * pct // 100
+        if action == "buy":
+            waiting = sum(amount for _, side, amount in self.pending if side == "buy")
+            if wanted > self.btc - waiting:
+                self.rejected += 1
+                return
+            self.pending.append((candle["asset"], "buy", wanted))
+            return
+        selling = sum(amount for asset, side, amount in self.pending
+                      if side == "sell" and asset == candle["asset"])
+        left = self.qty[candle["asset"]] - selling
         if left <= 0:
-            return self._refuse("no_position")
-        qty = want * PBTC // cd["c"]
+            self.rejected += 1
+            return
+        qty = wanted * SCALE // candle["c"]
         if qty == 0:
-            return self._refuse("zero_qty")
-        self.pending.append(
-            {"asset": cd["asset"], "side": "sell",
-             "amount": left if qty >= left else qty})
+            self.rejected += 1
+            return
+        self.pending.append((candle["asset"], "sell", left if qty >= left else qty))
 
     def run(self, decide):
         last = len(self.steps) - 1
         for k, step in enumerate(self.steps):
             self._fill_pending(step)
-            for cd in step:
-                self.latest[cd["asset"]] = cd["c"]
-                self._decide_one(cd, decide(k, cd), k == last)
-            self.curve.append(self.equity())
-        for _ in self.pending:
-            self._refuse("after_end")
+            for candle in step:
+                self.latest_close[candle["asset"]] = candle["c"]
+                self._apply(candle, decide(k, candle), k == last)
+            self.curve.append(self.holdings())
+        self.rejected += len(self.pending)
         self.pending = []
-        for a in UNIVERSE:
-            qty = self.qty[a]
+        for asset in ASSETS:
+            qty = self.qty[asset]
             if qty == 0:
                 continue
-            gross = value(qty, self.latest[a])
-            self.btc += after_fee(gross)
-            self.fees += gross - after_fee(gross)
-            self.qty[a] = 0
+            gross = _value(qty, self.latest_close[asset])
+            self.btc += _after_fee(gross)
+            self.fees += gross - _after_fee(gross)
+            self.qty[asset] = 0
         self.curve.append(self.btc)
         return self
 
-
-def score_of(curve, trades):
-    peak = curve[0]
-    num, den = 1, 1
-    for equity in curve:
-        if equity > peak:
-            peak = equity
-        if equity * den < num * peak:
-            num, den = equity, peak
-    final = curve[-1]
-    return {
-        "score": final * num // den,
-        "final": final,
-        "drawdown_ppm": (den - num) * 1_000_000 // den,
-        "trades": trades,
-    }
-
-
-def run_decider(steps, decide):
-    engine = Engine(steps).run(decide)
-    out = score_of(engine.curve, engine.trades)
-    out["refused"] = engine.refused
-    out["fees"] = engine.fees
-    return out
+    def score(self):
+        peak = self.curve[0]
+        keep_num, keep_den = 1, 1
+        for equity in self.curve:
+            if equity > peak:
+                peak = equity
+            if equity * keep_den < keep_num * peak:
+                keep_num, keep_den = equity, peak
+        final = self.curve[-1]
+        return {
+            "score_pbtc": final * keep_num // keep_den,
+            "final_pbtc": final,
+            "drawdown_ppm": (keep_den - keep_num) * 10 ** 6 // keep_den,
+            "trades": self.trades,
+            "rejected": self.rejected,
+            "fees_pbtc": self.fees,
+        }
 
 
-def hold_decider(_k, _cd):
-    return '{"action":"hold"}'
+# ------------------------------------------------------------------
+# Entrants
+# ------------------------------------------------------------------
+
+def _read_decision(text):
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    if obj.get("action") == "hold" and set(obj) == {"action"}:
+        return ("hold", 0)
+    if obj.get("action") in ("buy", "sell") and set(obj) == {"action", "pct"}:
+        pct = obj["pct"]
+        if isinstance(pct, bool) or not isinstance(pct, (int, float)):
+            return None
+        if int(pct) != pct or pct < 20 or pct > 100:
+            return None
+        return (obj["action"], int(pct))
+    return None
 
 
-def momentum_decider():
-    """The kit's momentum baseline: buy 20% after an up candle, sell
-    all after a down candle."""
-    views = {}
+class SubprocessBot:
+    """Runs main.py the way the grader does and answers in lockstep."""
 
-    def decide(_k, cd):
-        view = views.setdefault(cd["asset"], [False, None])
-        pending = view[1]
-        if pending is not None and cd["t"] == pending[1] + STEP_MS:
-            view[0] = pending[0] == "buy"
-        view[1] = None
-        if cd["c"] > cd["o"] and not view[0]:
-            view[1] = ("buy", cd["t"])
-            return '{"action":"buy","pct":20}'
-        if cd["c"] < cd["o"] and view[0]:
-            view[1] = ("sell", cd["t"])
-            return '{"action":"sell","pct":100}'
-        return '{"action":"hold"}'
+    def __init__(self):
+        self.proc = subprocess.Popen(
+            [sys.executable, "-P", "-s", os.path.join(REPO_DIR, "main.py")],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 
-    return decide
+    def decide(self, _step, candle):
+        line = json.dumps(
+            {"asset": candle["asset"], "t": candle["t"],
+             "open": str(candle["o"]), "high": str(candle["h"]),
+             "low": str(candle["l"]), "close": str(candle["c"]),
+             "volume": "0"}, separators=(",", ":"))
+        self.proc.stdin.write(line + "\n")
+        self.proc.stdin.flush()
+        answer = self.proc.stdout.readline()
+        if not answer:
+            raise RuntimeError("bot stopped answering")
+        return _read_decision(answer)
 
-
-def bot_decider():
-    import main as bot_main
-
-    bot = bot_main.Bot()
-
-    def decide(_k, cd):
-        return json.dumps(bot.decide(cd), separators=(",", ":"))
-
-    return decide
+    def close(self):
+        self.proc.stdin.close()
+        self.proc.wait(timeout=15)
 
 
-def fmt(result):
-    text = (
-        f"score={result['score']} ({result['score'] / PBTC:.6f} BTC)  "
-        f"final={result['final'] / PBTC:.6f} BTC  "
-        f"dd={result['drawdown_ppm'] / 10000:.4f}%  "
-        f"trades={result['trades']}  fees={result['fees'] / PBTC:.6f} BTC"
-    )
-    if result["refused"]:
-        text += f"  refused={result['refused']}"
-    return text
+def hold_decide(_step, _candle):
+    return ("hold", 0)
 
 
-def segments_of(steps, n):
-    size = len(steps) // n
-    return [
-        steps[i * size:(i + 1) * size if i < n - 1 else len(steps)]
-        for i in range(n)
-    ]
+class MomentumBaseline:
+    def __init__(self):
+        self.held = {asset: False for asset in ASSETS}
+        self.pending = {asset: None for asset in ASSETS}
+
+    def decide(self, _step, candle):
+        asset = candle["asset"]
+        pending = self.pending[asset]
+        if pending is not None and candle["t"] == pending[1] + STEP_MS:
+            self.held[asset] = pending[0] == "buy"
+        self.pending[asset] = None
+        if candle["c"] > candle["o"] and not self.held[asset]:
+            self.pending[asset] = ("buy", candle["t"])
+            return ("buy", 20)
+        if candle["c"] < candle["o"] and self.held[asset]:
+            self.pending[asset] = ("sell", candle["t"])
+            return ("sell", 100)
+        return ("hold", 0)
 
 
-def retime(steps):
-    base = steps[0][0]["t"] - STEP_MS if steps and steps[0] else 0
-    return [[dict(cd, t=base + (k + 1) * STEP_MS) for cd in step]
+def run_bot(steps):
+    bot = SubprocessBot()
+    try:
+        replay = Replay(steps).run(bot.decide)
+    finally:
+        bot.close()
+    return replay.score()
+
+
+def run_baseline(steps, decide):
+    return Replay(steps).run(decide).score()
+
+
+# ------------------------------------------------------------------
+# Robustness slices
+# ------------------------------------------------------------------
+
+def retimed(steps):
+    t0 = steps[0][0]["t"] if steps and steps[0] else 0
+    return [[{**candle, "t": t0 + k * STEP_MS} for candle in step]
             for k, step in enumerate(steps)]
 
 
 def mirrored(steps):
-    first = {}
+    first_close = {}
     for step in steps:
-        for cd in step:
-            first.setdefault(cd["asset"], cd["c"])
+        for candle in step:
+            first_close.setdefault(candle["asset"], candle["c"])
     out = []
     for step in steps:
-        new_step = []
-        for cd in step:
-            f = first[cd["asset"]]
-            inv = lambda p: max(1, f * f // p)
-            new_step.append({"asset": cd["asset"], "t": cd["t"],
-                             "o": inv(cd["o"]), "h": inv(cd["l"]),
-                             "l": inv(cd["h"]), "c": inv(cd["c"])})
-        out.append(new_step)
+        mirrored_step = []
+        for candle in step:
+            base = first_close[candle["asset"]] ** 2
+            o = base // candle["o"]
+            c = base // candle["c"]
+            h = max(base // candle["l"], o, c)
+            l = min(base // candle["h"], o, c)
+            mirrored_step.append({**candle, "o": o, "h": h, "l": l, "c": c})
+        out.append(mirrored_step)
     return out
 
 
 def reversed_window(steps):
-    closes = {a: [] for a in UNIVERSE}
+    closes = {asset: [] for asset in ASSETS}
+    opens = {asset: [] for asset in ASSETS}
     for step in steps:
-        for cd in step:
-            closes[cd["asset"]].append(cd["c"])
+        for candle in step:
+            closes[candle["asset"]].append(candle["c"])
+            opens[candle["asset"]].append(candle["o"])
+    n = len(steps)
+    t0 = steps[0][0]["t"]
     out = []
-    for k in range(len(steps)):
-        new_step = []
-        for a in UNIVERSE:
-            c = closes[a][::-1][k]
-            o = closes[a][::-1][k - 1] if k > 0 else c
-            new_step.append({"asset": a, "t": 0, "o": o,
-                             "h": max(o, c), "l": min(o, c), "c": c})
-        out.append(new_step)
-    return retime(out)
+    for k in range(n):
+        step = []
+        for asset in ASSETS:
+            c = closes[asset][n - 1 - k]
+            o = opens[asset][n - 1] if k == 0 else closes[asset][n - k]
+            step.append({"asset": asset, "t": t0 + k * STEP_MS,
+                         "o": o, "h": max(o, c), "l": min(o, c), "c": c})
+        out.append(step)
+    return out
 
 
-def bootstrap(steps, block=24, seed=1):
-    rng = random.Random(seed)
-    closes = {a: [] for a in UNIVERSE}
-    opens = {a: [] for a in UNIVERSE}
+def bootstrap_windows(steps, count=70):
+    closes = {asset: [] for asset in ASSETS}
+    opens = {asset: [] for asset in ASSETS}
     for step in steps:
-        for cd in step:
-            closes[cd["asset"]].append(cd["c"])
-            opens[cd["asset"]].append(cd["o"])
-    idx = []
-    while len(idx) < len(steps):
-        start = rng.randrange(0, len(steps) - block)
-        idx.extend(range(start, start + block))
-    idx = idx[:len(steps)]
-    price = {a: closes[a][0] for a in UNIVERSE}
-    out = []
-    for i in idx:
-        new_step = []
-        for a in UNIVERSE:
-            if i == 0:
-                r = g = 1.0
-            else:
-                r = closes[a][i] / closes[a][i - 1]
-                g = opens[a][i] / closes[a][i - 1]
-            o = max(1, int(price[a] * g))
-            c = max(1, int(price[a] * r))
-            new_step.append({"asset": a, "t": 0, "o": o,
-                             "h": max(o, c), "l": min(o, c), "c": c})
-            price[a] = c
-        out.append(new_step)
-    return retime(out)
+        for candle in step:
+            closes[candle["asset"]].append(candle["c"])
+            opens[candle["asset"]].append(candle["o"])
+    n = len(steps)
+    t0 = steps[0][0]["t"]
+    windows = []
+    for w in range(count):
+        rng = random.Random(1000 + w)
+        index = [0]
+        while len(index) < n:
+            block = rng.choice([12, 24, 48, 96])
+            start = rng.randint(1, n - 1 - block)
+            index.extend(range(start, start + block))
+        index = index[:n]
+        prev_close = {asset: closes[asset][0] for asset in ASSETS}
+        window = []
+        for k, s in enumerate(index):
+            step = []
+            for asset in ASSETS:
+                if k == 0:
+                    c = closes[asset][0]
+                    o = opens[asset][0]
+                else:
+                    c = prev_close[asset] * closes[asset][s] // closes[asset][s - 1]
+                    o = prev_close[asset] * opens[asset][s] // closes[asset][s - 1]
+                step.append({"asset": asset, "t": t0 + k * STEP_MS,
+                             "o": o, "h": max(o, c), "l": min(o, c), "c": c})
+                prev_close[asset] = c
+            window.append(step)
+        windows.append(window)
+    return windows
+
+
+# ------------------------------------------------------------------
+# Reporting
+# ------------------------------------------------------------------
+
+def fmt_row(name, result):
+    return (f"{name:<22} score {result['score_pbtc'] / SCALE:.6f}  "
+            f"final {result['final_pbtc'] / SCALE:.6f}  "
+            f"dd {result['drawdown_ppm'] / 10_000:.2f}%  "
+            f"trades {result['trades']:<4} rejected {result['rejected']:<3} "
+            f"fees {result['fees_pbtc'] / SCALE:.6f}")
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--kit", default=os.environ.get("KIT_DIR", ""))
-    parser.add_argument("--segments", type=int, default=3)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--kit", default=None, help="kit directory")
     args = parser.parse_args()
-    kit = args.kit or os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "..",
-        "u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4-kit",
-        "u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4-kit",
-    )
-    steps = load_steps(kit)
-    lines = sum(len(s) for s in steps)
-    print(f"practice window: {len(steps)} steps, {lines} candle lines")
+    kit = find_kit(args.kit)
+    steps = build_steps(kit)
+    print(f"practice window: {len(steps)} steps, "
+          f"{sum(len(s) for s in steps)} candle lines")
 
-    factories = [("hold", lambda: hold_decider),
-                 ("momentum", momentum_decider)]
-    if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                   "main.py")):
-        factories.append(("bot (main.py)", bot_decider))
+    print("\nfull window")
+    print(fmt_row("this bot", run_bot(steps)))
+    print(fmt_row("hold baseline", run_baseline(steps, hold_decide)))
+    momentum = MomentumBaseline()
+    print(fmt_row("momentum baseline", run_baseline(steps, momentum.decide)))
 
-    for name, factory in factories:
-        print(f"\n{name}: {fmt(run_decider(steps, factory()))}")
-        for i, segment in enumerate(segments_of(steps, args.segments)):
-            print(f"  segment {i + 1}/{args.segments} "
-                  f"({len(segment)} steps, cold start): "
-                  f"{fmt(run_decider(segment, factory()))}")
+    for label, count in (("cold-start segments of 96", 3),
+                         ("cold-start segments of 48", 6)):
+        size = len(steps) // count
+        scores = []
+        for i in range(count):
+            result = run_bot(retimed(steps[i * size:(i + 1) * size]))
+            scores.append(result["score_pbtc"] / SCALE)
+        print(f"\n{label}: " + ", ".join(f"{s:.6f}" for s in scores))
 
-    print("\nbot robustness:")
-    print(f"  mirrored: {fmt(run_decider(mirrored(steps), bot_decider()))}")
-    print(f"  reversed: {fmt(run_decider(reversed_window(steps), bot_decider()))}")
-    boots = [run_decider(bootstrap(steps, 24, seed), bot_decider())["score"] / PBTC
-             for seed in range(1, 16)]
-    boots += [run_decider(bootstrap(steps, 48, seed), bot_decider())["score"] / PBTC
-              for seed in range(101, 111)]
-    boots.sort()
-    print(f"  bootstrap x{len(boots)}: median={statistics.median(boots):.4f} "
-          f"p10={boots[len(boots) // 10]:.4f} min={boots[0]:.4f} "
-          f"above 1.0: {sum(1 for b in boots if b > 1)}/{len(boots)}")
+    print("\n" + fmt_row("mirrored window", run_bot(mirrored(steps))))
+    print(fmt_row("reversed window", run_bot(reversed_window(steps))))
+
+    thirds = [steps[0:96], steps[96:192], steps[192:288]]
+    perm_scores = []
+    for perm in itertools.permutations(range(3)):
+        joined = retimed(thirds[perm[0]] + thirds[perm[1]] + thirds[perm[2]])
+        perm_scores.append(run_bot(joined)["score_pbtc"] / SCALE)
+    print(f"\nsegment reorderings: min {min(perm_scores):.6f}  "
+          f"max {max(perm_scores):.6f}  "
+          f"all " + ", ".join(f"{s:.6f}" for s in perm_scores))
+
+    boot_scores = sorted(
+        run_bot(window)["score_pbtc"] / SCALE
+        for window in bootstrap_windows(steps))
+    above = sum(1 for s in boot_scores if s > 1.0)
+    print(f"\nblock bootstrap (70 windows): median "
+          f"{statistics.median(boot_scores):.6f}  "
+          f"p10 {boot_scores[7]:.6f}  min {boot_scores[0]:.6f}  "
+          f"max {boot_scores[-1]:.6f}  above 1.0: {above}/70")
 
 
 if __name__ == "__main__":

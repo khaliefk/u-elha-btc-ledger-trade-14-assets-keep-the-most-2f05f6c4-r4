@@ -55,8 +55,8 @@ For each asset the bot keeps bias-corrected exponential averages over
 7, 28 and 48 candles, the spread between the first two, returns over
 4, 16, 24 and 32 candles, an efficiency ratio (the net move over a
 lookback divided by the distance travelled candle by candle), a
-volatility estimate (an exponential average of absolute one-candle
-returns), and its position state. On each candle line it settles the
+volatility estimate (a 28-candle exponential average of absolute
+one-candle returns), and its position state. On each candle line it settles the
 pending order first, updates the readings, then decides.
 
 A buy needs one of two entry paths, plus the guards around both.
@@ -185,6 +185,7 @@ same way.
 | relative strength | weakest of 3 over 24 candles excluded | buy leaders, skip laggards |
 | breakout entry | 32-candle high +0.3%, 4-candle +1.4% | buys the ignition candle |
 | sizing | budget shares 48/38/30% by rank | per-asset cap 65%, total cap 100% |
+| volatility estimate | 28-candle average of absolute returns | sizes positions, scales the trailing stop |
 | scale-in | +20% on a new high with a stronger spread | at most twice, never after a trim |
 | gain banking | sell 25% at +7.5%, 20% more at +9% | percents of total holdings |
 | exits | spread -0.1%, trailing 2.5-4.5%, hard stop 3%, 56-candle clock | |
@@ -256,10 +257,9 @@ efficiency gates keep it out of the second segment's RAY spike), and
 reversed window 0.996202, both better than the third version's
 0.996537 and 0.994240, because the later fallback holds its forced
 trade for fewer candles. Across 70 block-bootstrap windows the
-median score is 1.0083 with 39 of 70 above 1.0, about the same
-centre as the third version (median 1.0081, 40 of 70): banking
-rarely binds in resampled windows, where positions usually exit
-before a 7.5% gain. Where banking does bind is the segment
+median score is 1.0065, the 10th percentile 0.9764, the worst
+0.9424, with 37 of 70 above 1.0: banking rarely binds in resampled
+windows, where positions usually exit before a 7.5% gain. Where banking does bind is the segment
 reorderings, which put the rally first and a reversal after it. The
 third version scores 0.8843 to 1.0485 there; this one scores 0.9984
 to 1.0630, because most of the gain is already in BTC when the

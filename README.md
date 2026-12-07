@@ -79,9 +79,9 @@ python3 backtest.py
 
 `backtest.py` replays the harness engine and prints this bot next
 to the kit's hold and momentum baselines, for the full window, for
-three cold-start segments, and for mirrored, reversed and
-block-bootstrap windows. Its numbers match `grade-local` to the
-pBTC.
+cold-start segments, and for mirrored, reversed, reordered and
+block-bootstrap windows. Its full-window numbers match
+`grade-local` to the pBTC.
 
 ## Practice window results
 
@@ -109,7 +109,7 @@ fired.
 Cold-start segment scores (96 steps each): 1.000000, 1.000000,
 1.062963. The gates keep the bot out of the first two segments
 entirely. The mirrored window scores 0.998986 and the reversed
-window 0.996202; block-bootstrap windows have a median of 1.0085.
+window 0.996202; block-bootstrap windows have a median of 1.0065.
 Windows that replay the three segments in a different order put
 the rally first and a reversal after it: the third version scores
 0.88 to 0.90 there, this one 1.00, because most of the gain is
